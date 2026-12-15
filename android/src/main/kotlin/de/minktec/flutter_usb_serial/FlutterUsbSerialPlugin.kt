@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Handler
@@ -28,14 +29,17 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 
 /** FlutterUsbSerialPlugin */
-class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
+class FlutterUsbSerialPlugin internal constructor(
+    private val mainHandler: Handler,
+) : FlutterPlugin, MethodCallHandler, ActivityAware {
+
+    constructor() : this(Handler(Looper.getMainLooper()))
 
     private lateinit var methodChannel: MethodChannel
     private lateinit var appContext: Context
     private lateinit var messenger: BinaryMessenger
     private var activity: Activity? = null
 
-    private val mainHandler = Handler(Looper.getMainLooper())
     private val portIdCounter = AtomicInteger(0)
     private val portMap = mutableMapOf<Int, PortEntry>()
 
@@ -58,14 +62,66 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
 
     // ── Inner types ───────────────────────────────────────────────────────────
 
-    private inner class PortEntry(
-        val driver: UsbSerialDriver,
-        val port: UsbSerialPort,
-    ) {
-        var ioManager: SerialInputOutputManager? = null
-        var eventSink: EventChannel.EventSink? = null
-        var eventChannel: EventChannel? = null
-        val pendingData = ArrayDeque<ByteArray>()
+    // All transitions run on the platform thread, including posted reader callbacks.
+    private class PortEntry(
+        private var pendingPort: UsbSerialPort?,
+        private var pendingConnection: UsbDeviceConnection?,
+        private var ioManager: SerialInputOutputManager?,
+        private var eventChannel: EventChannel?,
+    ) : EventChannel.StreamHandler {
+        private var eventSink: EventChannel.EventSink? = null
+        private val pendingData = ArrayDeque<ByteArray>()
+        val activePort: UsbSerialPort? get() = if (ioManager != null) pendingPort else null
+
+        override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+            if (activePort == null) return events.endOfStream()
+            eventSink = events
+            pendingData.forEach { events.success(it) }
+            pendingData.clear()
+        }
+
+        override fun onCancel(arguments: Any?) {
+            eventSink = null
+        }
+
+        fun receive(data: ByteArray) {
+            if (activePort == null) return
+            eventSink?.let { return it.success(data) }
+            if (pendingData.size >= MAX_PENDING_BUFFERS) pendingData.removeFirst()
+            pendingData.addLast(data)
+        }
+
+        fun close(readerFailed: Boolean = false): Boolean {
+            val manager = ioManager
+            ioManager = null
+            pendingData.clear()
+            try { manager?.stop() } catch (_: Exception) {}
+
+            // Retry only unfinished closes. The driver can swallow connection.close()
+            // failures, so always try the Android handle independently as well.
+            try {
+                pendingPort?.close()
+                pendingPort = null
+            } catch (_: Exception) {
+                // Keep the port for an explicit retry even if the connection closes.
+            }
+            try {
+                pendingConnection?.close()
+                pendingConnection = null
+            } catch (_: Exception) {
+                // A closed driver alone does not confirm release.
+            }
+
+            val sink = eventSink
+            eventSink = null
+            try { sink?.endOfStream() } catch (_: Exception) {}
+            // A reader may fail before Dart subscribes. Let that listener see EOF.
+            if (!readerFailed || sink != null) {
+                try { eventChannel?.setStreamHandler(null) } catch (_: Exception) {}
+                eventChannel = null
+            }
+            return pendingPort == null && pendingConnection == null
+        }
     }
 
     companion object {
@@ -113,8 +169,7 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         methodChannel.setMethodCallHandler(null)
-        portMap.values.forEach { closeEntry(it) }
-        portMap.clear()
+        portMap.entries.removeAll { it.value.close() }
         try { appContext.unregisterReceiver(hotplugReceiver) } catch (_: Exception) {}
         devicesEventSink = null
     }
@@ -279,75 +334,60 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         }
 
         val portId = portIdCounter.getAndIncrement()
-        val entry = PortEntry(driver, port)
+        startReader(
+            portId, port, connection,
+            SerialInputOutputManager(port), EventChannel(messenger, "$EVENT_CHANNEL_PREFIX/$portId"),
+        )
+        result.success(portId)
+    }
+
+    internal fun startReader(
+        portId: Int,
+        port: UsbSerialPort,
+        connection: UsbDeviceConnection,
+        ioManager: SerialInputOutputManager,
+        eventChannel: EventChannel,
+    ) {
+        val entry = PortEntry(port, connection, ioManager, eventChannel)
         portMap[portId] = entry
-
-        // Create a per-port EventChannel for streaming received bytes to Dart
-        val channelName = "$EVENT_CHANNEL_PREFIX/$portId"
-        val eventChannel = EventChannel(messenger, channelName)
-        entry.eventChannel = eventChannel
-        eventChannel.setStreamHandler(object : EventChannel.StreamHandler {
-            override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
-                entry.eventSink = events
-                // Flush any data buffered before Dart subscribed
-                entry.pendingData.forEach { events.success(it) }
-                entry.pendingData.clear()
-            }
-
-            override fun onCancel(arguments: Any?) {
-                entry.eventSink = null
-            }
-        })
-
-        // Start the async read loop
-        val ioManager = SerialInputOutputManager(port, object : SerialInputOutputManager.Listener {
+        eventChannel.setStreamHandler(entry)
+        ioManager.setListener(object : SerialInputOutputManager.Listener {
             override fun onNewData(data: ByteArray) {
-                mainHandler.post {
-                    val sink = entry.eventSink
-                    if (sink != null) {
-                        sink.success(data)
-                    } else {
-                        if (entry.pendingData.size >= MAX_PENDING_BUFFERS) {
-                            entry.pendingData.removeFirst()
-                        }
-                        entry.pendingData.addLast(data)
-                    }
-                }
+                mainHandler.post { entry.receive(data) }
             }
 
             override fun onRunError(e: Exception) {
                 mainHandler.post {
-                    entry.eventSink?.endOfStream()
-                    entry.eventSink = null
-                    portMap.remove(portId)
+                    // Keep the result until Dart acknowledges it with closePort.
+                    if (entry.activePort != null) entry.close(readerFailed = true)
                 }
             }
         })
         ioManager.start()
-        entry.ioManager = ioManager
-
-        result.success(portId)
     }
 
     private fun closePort(call: MethodCall, result: Result) {
         val portId = call.argument<Int>("portId") ?: return result.error("BAD_ARGS", "portId required", null)
-        val entry = portMap.remove(portId) ?: return result.error("PORT_NOT_FOUND", "Port $portId is not open", null)
-        closeEntry(entry)
+        val entry = portMap[portId] ?: return result.error("PORT_NOT_FOUND", "Port $portId is not open", null)
+        if (!entry.close()) {
+            return result.error("CLOSE_FAILED", "USB release for port $portId is unconfirmed", null)
+        }
+        portMap.remove(portId)
         result.success(null)
     }
 
     private fun isOpen(call: MethodCall, result: Result) {
         val portId = call.argument<Int>("portId") ?: return result.error("BAD_ARGS", "portId required", null)
-        result.success(portMap[portId]?.port?.isOpen == true)
+        result.success(portMap[portId]?.activePort?.isOpen == true)
     }
 
     // ── Data I/O ──────────────────────────────────────────────────────────────
 
     private fun write(call: MethodCall, result: Result) {
-        val entry = requirePort(call, result) ?: return
+        val port = requirePort(call, result) ?: return
         val data  = call.argument<ByteArray>("data") ?: return result.error("BAD_ARGS", "data required", null)
         try {
-            entry.port.write(data, 2000)
+            port.write(data, 2000)
             result.success(null)
         } catch (e: IOException) {
             result.error("WRITE_FAILED", e.message, null)
@@ -357,13 +397,13 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     // ── Port configuration ────────────────────────────────────────────────────
 
     private fun setParameters(call: MethodCall, result: Result) {
-        val entry    = requirePort(call, result) ?: return
+        val port     = requirePort(call, result) ?: return
         val baudRate = call.argument<Int>("baudRate") ?: 9600
         val dataBits = call.argument<Int>("dataBits") ?: UsbSerialPort.DATABITS_8
         val stopBits = call.argument<Int>("stopBits") ?: UsbSerialPort.STOPBITS_1
         val parity   = call.argument<Int>("parity")   ?: UsbSerialPort.PARITY_NONE
         try {
-            entry.port.setParameters(baudRate, dataBits, stopBits, parity)
+            port.setParameters(baudRate, dataBits, stopBits, parity)
             result.success(null)
         } catch (e: IOException) {
             result.error("SET_PARAMS_FAILED", e.message, null)
@@ -371,7 +411,7 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     private fun setFlowControl(call: MethodCall, result: Result) {
-        val entry = requirePort(call, result) ?: return
+        val port = requirePort(call, result) ?: return
         val mode  = call.argument<String>("mode") ?: return result.error("BAD_ARGS", "mode required", null)
         val fc = when (mode) {
             "RTS_CTS"         -> UsbSerialPort.FlowControl.RTS_CTS
@@ -381,7 +421,7 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
             else              -> UsbSerialPort.FlowControl.NONE
         }
         try {
-            entry.port.setFlowControl(fc)
+            port.setFlowControl(fc)
             result.success(null)
         } catch (e: IOException) {
             result.error("FLOW_CTRL_FAILED", e.message, null)
@@ -391,11 +431,11 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     private fun purgeHwBuffers(call: MethodCall, result: Result) {
-        val entry      = requirePort(call, result) ?: return
+        val port       = requirePort(call, result) ?: return
         val purgeWrite = call.argument<Boolean>("purgeWrite") ?: true
         val purgeRead  = call.argument<Boolean>("purgeRead")  ?: true
         try {
-            entry.port.purgeHwBuffers(purgeWrite, purgeRead)
+            port.purgeHwBuffers(purgeWrite, purgeRead)
             result.success(null)
         } catch (e: IOException) {
             result.error("PURGE_FAILED", e.message, null)
@@ -405,10 +445,10 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     private fun setBreak(call: MethodCall, result: Result) {
-        val entry = requirePort(call, result) ?: return
+        val port = requirePort(call, result) ?: return
         val value = call.argument<Boolean>("value") ?: false
         try {
-            entry.port.setBreak(value)
+            port.setBreak(value)
             result.success(null)
         } catch (e: IOException) {
             result.error("BREAK_FAILED", e.message, null)
@@ -420,10 +460,10 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     // ── Control lines ─────────────────────────────────────────────────────────
 
     private fun setRTS(call: MethodCall, result: Result) {
-        val entry = requirePort(call, result) ?: return
+        val port = requirePort(call, result) ?: return
         val value = call.argument<Boolean>("value") ?: false
         try {
-            entry.port.setRTS(value)
+            port.setRTS(value)
             result.success(null)
         } catch (e: IOException) {
             result.error("CONTROL_LINE_FAILED", e.message, null)
@@ -433,10 +473,10 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     private fun setDTR(call: MethodCall, result: Result) {
-        val entry = requirePort(call, result) ?: return
+        val port = requirePort(call, result) ?: return
         val value = call.argument<Boolean>("value") ?: false
         try {
-            entry.port.setDTR(value)
+            port.setDTR(value)
             result.success(null)
         } catch (e: IOException) {
             result.error("CONTROL_LINE_FAILED", e.message, null)
@@ -446,9 +486,9 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     private fun getControlLines(call: MethodCall, result: Result) {
-        val entry = requirePort(call, result) ?: return
+        val port = requirePort(call, result) ?: return
         try {
-            val lines = entry.port.getControlLines()
+            val lines = port.getControlLines()
             result.success(
                 mapOf(
                     "RTS" to lines.contains(UsbSerialPort.ControlLine.RTS),
@@ -469,9 +509,9 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     private fun getSupportedControlLines(call: MethodCall, result: Result) {
-        val entry = requirePort(call, result) ?: return
+        val port = requirePort(call, result) ?: return
         try {
-            val supported = entry.port.getSupportedControlLines()
+            val supported = port.getSupportedControlLines()
             result.success(supported.map { it.name })
         } catch (e: IOException) {
             result.error("CONTROL_LINE_FAILED", e.message, null)
@@ -517,18 +557,11 @@ class FlutterUsbSerialPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
             ?: run { result.error("DEVICE_NOT_FOUND", "Device $deviceId not found", null); null }
     }
 
-    private fun requirePort(call: MethodCall, result: Result): PortEntry? {
+    private fun requirePort(call: MethodCall, result: Result): UsbSerialPort? {
         val portId = call.argument<Int>("portId")
             ?: run { result.error("BAD_ARGS", "portId required", null); return null }
-        return portMap[portId]
+        return portMap[portId]?.activePort
             ?: run { result.error("PORT_NOT_FOUND", "Port $portId is not open", null); null }
-    }
-
-    private fun closeEntry(entry: PortEntry) {
-        entry.ioManager?.stop()
-        entry.eventSink?.endOfStream()
-        entry.eventChannel?.setStreamHandler(null)
-        try { entry.port.close() } catch (_: IOException) {}
     }
 
     private fun driverTypeName(driver: UsbSerialDriver): String =
